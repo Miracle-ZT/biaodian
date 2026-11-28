@@ -1,0 +1,13 @@
+# exported backups (contain personal addresses)
+标点-*.json
+
+# temp files
+.tmp/
+*.tmp
+
+HANDOVER.md
+
+# os / editor junk
+.DS_Store
+Thumbs.db
+desktop.ini
