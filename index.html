@@ -192,7 +192,7 @@ textarea.ed-ipt{height:auto;padding:6px 8px;resize:vertical;line-height:1.45}
         <div class="lh-title">我的地点<span id="count">0</span></div>
         <div class="lh-tools">
           <label><input type="checkbox" id="showNum" checked>编号</label>
-          <button class="btn ghost" id="btnFit" style="height:24px;padding:0 8px">全部视野</button>
+          <button class="btn ghost" id="btnFit" style="height:24px;padding:0 8px" title="把当前列表里的点全部放进视野">视野</button>
         </div>
       </div>
 
@@ -747,9 +747,16 @@ function flyTo(p, zoom){
   S.map.centerAndZoom(new window.BMapGL.Point(p.lng, p.lat), zoom || 16);
 }
 
-function fitAll(){
-  if (!S.map || !window.BMapGL || !S.places.length) return;
-  const pts = S.places.map(function(p){ return new window.BMapGL.Point(p.lng, p.lat); });
+// 视野跟列表保持一致：有标签筛选时只框当前列表里的点，
+// 不再为画不出来的点留白（否则选中的点会被压成屏幕中间一小撮）。
+function fitView(){
+  if (!S.map || !window.BMapGL) return;
+  const list = visiblePlaces();
+  if (!list.length) {
+    toast(S.places.length ? '当前标签下没有地点' : '还没有地点');
+    return;
+  }
+  const pts = list.map(function(p){ return new window.BMapGL.Point(p.lng, p.lat); });
   if (pts.length === 1) S.map.centerAndZoom(pts[0], 16);
   else S.map.setViewport(pts);
 }
@@ -811,9 +818,12 @@ function importJSON(ev){
         '「取消」=  追加到现有地点后面'
       );
       S.places = replace ? clean : S.places.concat(clean);
+      // 导入后回到「全部」：筛选还开着的话，新导入的点可能不在当前标签里，
+      // 列出来却看不见，视野也会跟着对不上。
+      S.filter.clear();
       saveStore();
       renderAll();
-      fitAll();
+      fitView();
       toast(replace ? ('已覆盖，共 ' + S.places.length + ' 个') : ('已追加，共 ' + S.places.length + ' 个'));
     } catch (e) {
       toast('解析失败：' + e.message);
@@ -850,7 +860,7 @@ function bindEvents(){
   $('#q').addEventListener('keydown', function(e){ if (e.key === 'Enter') doSearch(); });
   $('#city').addEventListener('keydown', function(e){ if (e.key === 'Enter') doSearch(); });
 
-  $('#btnFit').addEventListener('click', fitAll);
+  $('#btnFit').addEventListener('click', fitView);
   $('#btnExport').addEventListener('click', exportJSON);
   $('#btnImport').addEventListener('click', function(){ $('#fileInput').click(); });
   $('#fileInput').addEventListener('change', importJSON);
@@ -942,7 +952,7 @@ function bindEvents(){
     await loadBaiduScript();
     initMap();
     renderMarkers();
-    if (S.places.length) fitAll();
+    if (S.places.length) fitView();
   } catch (err) {
     console.error(err);
     setHint('地图加载失败：' + err.message + '\n点右上角「AK」检查配置');
