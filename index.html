@@ -262,6 +262,12 @@ const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => (
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 const round = v => Math.round(v * 1e6) / 1e6;
 
+// 拖拽事件里可能混进墨卡托坐标（百万级），写进 p.lng/p.lat 前统一挡掉
+function isLngLat(v){
+  return !!v && Number.isFinite(v.lng) && Number.isFinite(v.lat) &&
+         Math.abs(v.lng) <= 180 && Math.abs(v.lat) <= 90;
+}
+
 let toastTimer = null;
 let markerTimer = null;
 let listSearchComposing = false;
@@ -548,8 +554,15 @@ function renderMarkers(){
     marker.enableDragging();
 
     marker.addEventListener('dragend', function(e){
-      const np = (e && e.point) || (e && e.latlng) || marker.getPosition();
-      if (!np) return;
+      // BMapGL 的 dragend 里 e.point/pointMC 是墨卡托坐标（米），e.latLng 才是经纬度；
+      // 逐个候选校验，别把投影坐标写进 p.lng/p.lat。
+      const cands = [e && e.latLng, e && e.latlng, marker.getPosition()];
+      const np = cands.find(isLngLat);
+      if (!np) {
+        marker.setPosition(new window.BMapGL.Point(p.lng, p.lat));
+        toast('位置坐标异常，已取消这次移动');
+        return;
+      }
       p.lng = round(np.lng);
       p.lat = round(np.lat);
       p.updatedAt = Date.now();
