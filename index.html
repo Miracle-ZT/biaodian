@@ -286,6 +286,7 @@ const S = {
   map: null,
   local: null,
   markers: new Map(),
+  labels: new Map(),      // p.id → 编号 Label（独立覆盖物，位置要单独同步）
   places: [],
   results: [],
   filter: new Set(),
@@ -547,6 +548,7 @@ function renderMarkers(){
   if (!S.map || !window.BMapGL) return;
   S.map.clearOverlays();
   S.markers.clear();
+  S.labels.clear();       // 旧 label 已被 clearOverlays 移除，引用一起丢掉
 
   visiblePlaces().forEach(p => {
     const pt = new window.BMapGL.Point(p.lng, p.lat);
@@ -568,6 +570,9 @@ function renderMarkers(){
       p.updatedAt = Date.now();
       saveStore();
       marker.setPosition(new window.BMapGL.Point(p.lng, p.lat));
+      // 编号是独立覆盖物，marker.setPosition 不带动它，要单独同步位置
+      const lb = S.labels.get(p.id);
+      if (lb) lb.setPosition(new window.BMapGL.Point(p.lng, p.lat));
     });
 
     marker.addEventListener('click', function(){
@@ -600,6 +605,7 @@ function renderMarkers(){
         whiteSpace: 'nowrap'
       });
       S.map.addOverlay(label);
+      S.labels.set(p.id, label);
     }
   });
 
