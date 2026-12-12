@@ -118,7 +118,11 @@ aside{flex:none;width:372px;display:flex;flex-direction:column;min-height:0;back
 .p-note{font-size:11.5px;color:#7a828e;margin-top:3px;word-break:break-word}
 .p-act{flex:none;display:flex;gap:2px;opacity:0;transition:opacity .12s}
 .place:hover .p-act,.place.active .p-act{opacity:1}
-.mini{width:22px;height:22px;border-radius:5px;font-size:12px;color:#8a919c;line-height:1}
+.mini{
+  width:22px;height:22px;border-radius:5px;font-size:12px;color:#8a919c;line-height:1;
+  display:flex;align-items:center;justify-content:center;
+}
+.mini img{width:13px;height:13px;display:block}
 .mini:hover{background:#e7ebf2;color:var(--text)}
 
 /* ---------- 编辑态 ---------- */
@@ -144,6 +148,23 @@ textarea.ed-ipt{height:auto;padding:6px 8px;resize:vertical;line-height:1.45}
   font-size:13px;color:#8a919c;text-align:center;padding:24px;pointer-events:none;
   white-space:pre-line;line-height:1.8;
 }
+
+/* ---------- 位置调整工具条（只在「调整位置」模式里出现） ---------- */
+#moveBar{
+  position:absolute;left:50%;top:24px;transform:translateX(-50%);
+  display:flex;align-items:center;gap:10px;padding:9px 12px;
+  background:#fff;border:1px solid #e3e8ef;border-radius:10px;
+  box-shadow:0 8px 24px rgba(15,23,42,.14);z-index:9000;max-width:calc(100% - 48px);
+}
+.mt-ico{flex:none;width:28px;height:28px;border-radius:8px;background:#fff4e6;display:flex;align-items:center;justify-content:center}
+.mt-ico img{width:16px;height:16px;display:block}
+.mt-main{min-width:0;flex:1}
+.mt-t{font-size:13px;font-weight:600;line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:280px}
+.mt-s{font-size:11.5px;color:var(--muted);line-height:1.4;margin-top:1px}
+.mt-right{flex:none;display:flex;align-items:center;gap:6px}
+.mt-dist{font-size:11.5px;color:#b26a00;white-space:nowrap;visibility:hidden}
+.mt-dist.on{visibility:visible}
+.mt-right .btn{height:28px;font-size:12.5px;padding:0 12px}
 
 /* ---------- AK 弹窗 ---------- */
 #akModal{position:fixed;inset:0;background:rgba(18,22,28,.45);display:none;align-items:center;justify-content:center;z-index:9000}
@@ -292,11 +313,16 @@ const S = {
   filter: new Set(),
   keyword: '',
   editing: null,
+  moving: null,           // { id, base:{lng,lat}, lng, lat } —— 位置调整中的 pending，确认前不落库
   active: null,
   preview: null,
   ak: '',
   showNum: true
 };
+
+// 同一时刻只允许一个「编辑」：改名/标签/备注，或调整位置
+function busy(){ return !!(S.editing || S.moving); }
+function busyMsg(){ return S.moving ? '先确认或取消位置调整' : '先保存或取消编辑'; }
 
 /* =========================================================
    判重
@@ -465,8 +491,8 @@ function visiblePlaces(){
   const kw = normKeyword();
   if (!S.filter.size && !kw) return S.places.slice();
   return S.places.filter(p => {
-    // 编辑行不能被筛掉，否则会卡在一个看不见的编辑态里
-    if (p.id === S.editing) return true;
+    // 编辑行 / 正在调整位置的点不能被筛掉，否则会卡在一个看不见的编辑态里
+    if (p.id === S.editing || (S.moving && p.id === S.moving.id)) return true;
     if (S.filter.size && !(Array.isArray(p.tags) ? p.tags : []).some(t => S.filter.has(t))) return false;
     return matchesKeyword(p, kw);
   });
@@ -475,6 +501,12 @@ function visiblePlaces(){
 function renderPlaces(){
   // 编辑中的点正常在列表里；万一它已被移除，顺手解除锁定
   if (S.editing && !S.places.some(p => p.id === S.editing)) S.editing = null;
+  // 位置调整中的点同理，连工具条一起收掉
+  if (S.moving && !S.places.some(p => p.id === S.moving.id)) {
+    S.moving = null;
+    const bar = $('#moveBar');
+    if (bar) bar.remove();
+  }
   syncListSearchUI();
   const host = $('#places');
   const list = visiblePlaces();
@@ -516,6 +548,9 @@ function renderPlaces(){
         '</div>' +
         '<div class="p-act">' +
           '<button class="mini" data-act="edit" title="编辑">✎</button>' +
+          (S.active === p.id
+            ? '<button class="mini" data-act="move" title="调整位置"><img alt="调整位置" src="' + moveIcon('#2f6fed') + '"></button>'
+            : '') +
           '<button class="mini" data-act="del" title="删除">✕</button>' +
         '</div>' +
       '</div>';
@@ -551,35 +586,63 @@ function renderMarkers(){
   S.labels.clear();       // 旧 label 已被 clearOverlays 移除，引用一起丢掉
 
   visiblePlaces().forEach(p => {
-    const pt = new window.BMapGL.Point(p.lng, p.lat);
-    const marker = new window.BMapGL.Marker(pt);
-    marker.enableDragging();
+    // 只有正在调整位置的那一个点可拖；它的坐标一律从 S.moving 取，保证任何一次重绘都不丢 pending
+    const isMoving = !!(S.moving && S.moving.id === p.id);
+    const pos = isMoving ? S.moving : p;
+    const pt = new window.BMapGL.Point(pos.lng, pos.lat);
+    let marker;
+    if (isMoving) {
+      try {
+        marker = new window.BMapGL.Marker(pt, {
+          icon: new window.BMapGL.Icon(movingIconUrl(), new window.BMapGL.Size(28, 38),
+                                       { anchor: new window.BMapGL.Size(14, 38) })
+        });
+      } catch (e) {
+        marker = new window.BMapGL.Marker(pt);   // 换图失败也得能拖，别把模式卡死
+      }
+      marker.enableDragging();
+      if (marker.setZIndex) marker.setZIndex(999);
+    } else {
+      marker = new window.BMapGL.Marker(pt);
+    }
 
     marker.addEventListener('dragend', function(e){
       // BMapGL 的 dragend 里 e.point/pointMC 是墨卡托坐标（米），e.latLng 才是经纬度；
       // 逐个候选校验，别把投影坐标写进 p.lng/p.lat。
       const cands = [e && e.latLng, e && e.latlng, marker.getPosition()];
       const np = cands.find(isLngLat);
-      if (!np) {
+      const cur = (S.moving && S.moving.id === p.id) ? S.moving : null;
+      if (!cur) {                     // 不在位置调整模式却被拖动：不落库，弹回原位
         marker.setPosition(new window.BMapGL.Point(p.lng, p.lat));
+        return;
+      }
+      if (!np) {
+        marker.setPosition(new window.BMapGL.Point(cur.lng, cur.lat));
         toast('位置坐标异常，已取消这次移动');
         return;
       }
-      p.lng = round(np.lng);
-      p.lat = round(np.lat);
-      p.updatedAt = Date.now();
-      saveStore();
-      marker.setPosition(new window.BMapGL.Point(p.lng, p.lat));
+      // 只更新内存里的 pending，点「确认」时才写 p 和 localStorage
+      cur.lng = round(np.lng);
+      cur.lat = round(np.lat);
+      marker.setPosition(new window.BMapGL.Point(cur.lng, cur.lat));
       // 编号是独立覆盖物，marker.setPosition 不带动它，要单独同步位置
       const lb = S.labels.get(p.id);
-      if (lb) lb.setPosition(new window.BMapGL.Point(p.lng, p.lat));
+      if (lb) lb.setPosition(new window.BMapGL.Point(cur.lng, cur.lat));
+      updateMoveBar();
     });
 
     marker.addEventListener('click', function(){
       if (visiblePlaces().indexOf(p) === -1) return;   // 标记还没跟上搜索时，不对已筛掉的点弹气泡
+      if (S.moving) {                                  // 位置调整中：点自己忽略，点别人先提示
+        if (S.moving.id !== p.id) toast('先确认或取消位置调整');
+        return;
+      }
       if (S.editing) { showInfo(p); return; }          // 编辑中只弹气泡，不重绘列表
       S.active = p.id;
       renderPlaces();
+      // 「调整位置」入口在列表行里，把这一行滚进来，别让按钮停在视野外
+      const row = document.querySelector('.place[data-id="' + p.id + '"]');
+      if (row && row.scrollIntoView) row.scrollIntoView({ block: 'nearest' });
       showInfo(p);
     });
 
@@ -633,6 +696,25 @@ function previewIconUrl(){
   const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="28" height="38" viewBox="0 0 28 38">' +
     '<path d="M14 2C7.4 2 2 7.2 2 13.6 2 22.4 14 36 14 36s12-13.6 12-22.4C26 7.2 20.6 2 14 2z" ' +
     'fill="#2f6fed" stroke="#ffffff" stroke-width="2.5"/>' +
+    '<circle cx="14" cy="13" r="4.2" fill="#ffffff"/></svg>';
+  return 'data:image/svg+xml;charset=UTF-8,' + encodeURIComponent(svg);
+}
+
+// 「调整位置」按钮的十字图标。用内联 SVG 而不是字符：⌖ / ✥ 在微软雅黑里是缺字，会显示成方框
+function moveIcon(color){
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20" ' +
+    'fill="none" stroke="' + color + '" stroke-width="1.8" stroke-linecap="round">' +
+    '<circle cx="10" cy="10" r="4.8"/>' +
+    '<path d="M10 1.8v3.2M10 15v3.2M1.8 10h3.2M15 10h3.2"/>' +
+    '<circle cx="10" cy="10" r="1.2" fill="' + color + '" stroke="none"/></svg>';
+  return 'data:image/svg+xml;charset=UTF-8,' + encodeURIComponent(svg);
+}
+
+// 位置调整中的图钉：和默认图钉同尺寸同锚点，只换颜色，避免换图后点看起来偏了
+function movingIconUrl(){
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="28" height="38" viewBox="0 0 28 38">' +
+    '<path d="M14 2C7.4 2 2 7.2 2 13.6 2 22.4 14 36 14 36s12-13.6 12-22.4C26 7.2 20.6 2 14 2z" ' +
+    'fill="#f08c22" stroke="#ffffff" stroke-width="2.5"/>' +
     '<circle cx="14" cy="13" r="4.2" fill="#ffffff"/></svg>';
   return 'data:image/svg+xml;charset=UTF-8,' + encodeURIComponent(svg);
 }
@@ -729,7 +811,7 @@ function initMap(){
 
   // 右键地图：在光标处新建一个地点（适合手动微调路名代表点）
   map.addEventListener('rightclick', function(e){
-    if (S.editing) { toast('先保存或取消编辑'); return; }
+    if (busy()) { toast(busyMsg()); return; }
     const pt = (e && e.latlng) || (e && e.point);
     if (!pt) return;
     resetListSearch();
@@ -876,7 +958,7 @@ function showResults(list, msg){
    增删改
    ========================================================= */
 function addResult(i){
-  if (S.editing) { toast('先保存或取消编辑'); return; }
+  if (busy()) { toast(busyMsg()); return; }
   const r = S.results[i];
   if (!r) return;
   const hadSearch = !!String(S.keyword || '').trim();
@@ -1009,6 +1091,112 @@ function fitView(){
 }
 
 /* =========================================================
+   位置调整（显式模式）
+   ---------------------------------------------------------
+   标记只有在这个模式里才可拖。拖动只改内存里的 pending，
+   点「确认」才写 p + localStorage；取消 / Esc 原样退回。
+   刷新页面 = 放弃这次调整（和文本框编辑态一致）。
+   ========================================================= */
+const MOVE_ZOOM = 17;   // 折中：1 像素约 1 米，够放到门口又保留街道上下文；需要更近就调到 19（官方范围 3–19）
+
+function moveBarHTML(p){
+  return '' +
+    '<div class="mt-ico"><img alt="" src="' + moveIcon('#e8890c') + '"></div>' +
+    '<div class="mt-main">' +
+      '<div class="mt-t">正在调整「' + esc(p.name || p.address || '未命名') + '」的位置</div>' +
+      '<div class="mt-s">拖动地图上的标记，确认后保存</div>' +
+    '</div>' +
+    '<div class="mt-right">' +
+      '<span class="mt-dist" id="mtDist"></span>' +
+      '<button class="btn" type="button" data-mt="cancel">取消</button>' +
+      '<button class="btn primary" type="button" data-mt="ok">确认</button>' +
+    '</div>';
+}
+
+function renderMoveBar(p){
+  let bar = $('#moveBar');
+  if (!bar) {
+    if (!S.map) return;
+    bar = document.createElement('div');
+    bar.id = 'moveBar';
+    // 工具条浮在地图上，别让点击/按住冒泡下去被当成地图手势
+    bar.addEventListener('click', function(e){
+      e.stopPropagation();
+      const b = e.target.closest('[data-mt]');
+      if (!b) return;
+      if (b.getAttribute('data-mt') === 'ok') confirmMove();
+      else cancelMove();
+    });
+    ['mousedown', 'dblclick'].forEach(function(ev){
+      bar.addEventListener(ev, function(e){ e.stopPropagation(); });
+    });
+    $('#map').appendChild(bar);
+  }
+  bar.innerHTML = moveBarHTML(p);
+  updateMoveBar();
+}
+
+function updateMoveBar(){
+  const el = $('#mtDist');
+  if (!el || !S.moving) return;
+  const d = distMeters(S.moving.base.lng, S.moving.base.lat, S.moving.lng, S.moving.lat);
+  el.textContent = d < 1 ? '位置未改动' : '已移动约 ' + Math.round(d) + ' 米';
+  el.classList.toggle('on', d >= 1);
+}
+
+function enterMove(id){
+  if (S.moving && S.moving.id === id) return;   // 连点两下同一个「调整位置」按钮
+  if (busy()) { toast(busyMsg()); return; }
+  if (!S.map) { toast('地图还没加载好'); return; }
+  const p = S.places.find(function(x){ return x.id === id; });
+  if (!p) return;
+  clearPreview();
+  // 气泡开在固定坐标上，不关的话拖完会留在原地
+  if (S.map) { try { S.map.closeInfoWindow(); } catch (e) {} }
+  S.moving = { id: id, base: { lng: p.lng, lat: p.lat }, lng: p.lng, lat: p.lat };
+  S.active = id;
+  renderPlaces();
+  renderMarkers();
+  flyTo(S.moving, MOVE_ZOOM);   // 不放大就谈不上「精确」，1 像素几十米
+  renderMoveBar(p);
+}
+
+function exitMove(){
+  if (!S.moving) return;
+  const id = S.moving.id;
+  S.moving = null;
+  const bar = $('#moveBar');
+  if (bar) bar.remove();
+  renderPlaces();
+  renderMarkers();
+  const p = S.places.find(function(x){ return x.id === id; });
+  if (p) showInfo(p);
+}
+
+function cancelMove(){
+  if (!S.moving) return;
+  exitMove();
+}
+
+function confirmMove(){
+  const m = S.moving;
+  if (!m) return;
+  const p = S.places.find(function(x){ return x.id === m.id; });
+  if (!p) {   // 兜底：目标被导入/删除绕过了守卫，按 id 找不到就不要写脏数据
+    console.warn('[biaodian] 位置调整的目标已不存在，放弃这次修改');
+    exitMove();
+    return;
+  }
+  const d = distMeters(m.base.lng, m.base.lat, m.lng, m.lat);
+  p.lng = m.lng;
+  p.lat = m.lat;
+  p.updatedAt = Date.now();
+  const ok = saveStore();
+  exitMove();
+  if (ok && d >= 1) toast('已更新位置，移动约 ' + Math.round(d) + ' 米');
+}
+
+/* =========================================================
    导出 / 导入
    ========================================================= */
 function exportJSON(){
@@ -1035,12 +1223,12 @@ function exportJSON(){
 }
 
 function importJSON(ev){
-  if (S.editing) { toast('先保存或取消编辑'); ev.target.value = ''; return; }
+  if (busy()) { toast(busyMsg()); ev.target.value = ''; return; }
   const file = ev.target.files && ev.target.files[0];
   if (!file) return;
   const reader = new FileReader();
   reader.onload = function(){
-    if (S.editing) { toast('先保存或取消编辑'); return; }
+    if (busy()) { toast(busyMsg()); return; }
     try {
       const d = JSON.parse(String(reader.result));
       const arr = Array.isArray(d) ? d : (d.places || []);
@@ -1156,12 +1344,12 @@ function bindEvents(){
   $('#btnFit').addEventListener('click', fitView);
   $('#btnExport').addEventListener('click', exportJSON);
   $('#btnImport').addEventListener('click', function(){
-    if (S.editing) { toast('先保存或取消编辑'); return; }
+    if (busy()) { toast(busyMsg()); return; }
     $('#fileInput').click();
   });
   $('#fileInput').addEventListener('change', importJSON);
   $('#btnAk').addEventListener('click', function(){
-    if (S.editing) { toast('先保存或取消编辑'); return; }
+    if (busy()) { toast(busyMsg()); return; }
     openAk();
   });
   $('#akCancel').addEventListener('click', closeAk);
@@ -1190,6 +1378,8 @@ function bindEvents(){
   $('#tagbar').addEventListener('click', function(e){
     const chip = e.target.closest('.chip');
     if (!chip) return;
+    // 筛选只是视图操作：位置调整中允许用（移动中的点被强制留在列表里，不会失联）；
+    // 文本编辑中仍然要拦，因为重绘会把没保存的输入框内容冲掉
     if (S.editing) { toast('先保存或取消编辑'); return; }
     const t = chip.getAttribute('data-tag');
     if (t === '__all') {
@@ -1208,15 +1398,18 @@ function bindEvents(){
     const root = e.target.closest('.place');
     if (!root) return;
     const id = root.getAttribute('data-id');
-    if (S.editing && id !== S.editing) { toast('先保存或取消编辑'); return; }
+    if ((S.editing && id !== S.editing) || (S.moving && id !== S.moving.id)) { toast(busyMsg()); return; }
     const actEl = e.target.closest('[data-act]');
     const act = actEl ? actEl.getAttribute('data-act') : null;
 
+    if (act === 'move') { enterMove(id); return; }
+    // 位置调整中不许从行内进编辑/删除，否则会同时开两个编辑态
+    if (S.moving && (act === 'edit' || act === 'del')) { toast(busyMsg()); return; }
     if (act === 'edit') { S.editing = id; S.active = id; renderPlaces(); return; }
     if (act === 'del')  { deletePlace(id); return; }
     if (act === 'save') { saveEdit(id); return; }
     if (act === 'cancel') { cancelEdit(id); return; }
-    if (S.editing) return;          // 编辑态里点空白不要跳转
+    if (busy()) return;             // 编辑 / 位置调整态里点空白不要跳转
     selectPlace(id);
   });
 
@@ -1231,6 +1424,15 @@ function bindEvents(){
       const root = e.target.closest('.place.editing');
       if (root) cancelEdit(root.getAttribute('data-id'));
     }
+  });
+
+  // 位置调整：Esc 取消。焦点在输入框里时把 Esc 让给输入框（清搜索 / 退出编辑）
+  document.addEventListener('keydown', function(e){
+    if (e.key !== 'Escape' || !S.moving) return;
+    const t = e.target;
+    if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
+    e.preventDefault();
+    cancelMove();
   });
 }
 
